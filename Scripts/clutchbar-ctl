@@ -1,0 +1,403 @@
+#!/bin/zsh
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+STATE_DIR="/var/run/clutchbar"
+PID_FILE="$STATE_DIR/watchdog.pid"
+STATE_FILE="$STATE_DIR/state"
+FROZEN_FILE="$STATE_DIR/frozen.pids"
+RENICED_FILE="$STATE_DIR/reniced.pids"
+TASKPOLICY_FILE="$STATE_DIR/taskpolicy.pids"
+THROTTLED_LEGACY_FILE="$STATE_DIR/throttled.pids"
+SPOTLIGHT_FILE="$STATE_DIR/spotlight.pids"
+AWDL_FILE="$STATE_DIR/awdl.managed"
+
+LABEL="local.clutchbar.watchdog"
+PLIST="/Library/LaunchDaemons/${LABEL}.plist"
+PHOTOS_PROCS=("photoanalysisd" "mediaanalysisd" "photolibraryd")
+ICLOUD_PROCS=("cloudd" "bird")
+ALL_FREEZE_PROCS=("${ICLOUD_PROCS[@]}" "${PHOTOS_PROCS[@]}")
+DEFAULT_OPTS="awdl,photos,icloud,spotlight,tm"
+
+mkdir -p "$STATE_DIR"
+
+has_opt() {
+  local opts="$1"
+  local flag="$2"
+  [[ ",${opts}," == *",${flag},"* ]]
+}
+
+ensure_plist() {
+  if [[ ! -f "$PLIST" ]] || ! /usr/bin/grep -q "ThrottleInterval" "$PLIST" 2>/dev/null; then
+    /bin/launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+    cat > "$PLIST" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.clutchbar.watchdog</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/clutchbar-ctl</string>
+    <string>_watchdog</string>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ThrottleInterval</key>
+  <integer>0</integer>
+</dict>
+</plist>
+PLIST_EOF
+    chown root:wheel "$PLIST"
+    chmod 644 "$PLIST"
+  fi
+}
+
+find_pids() {
+  local pat="$1"
+  [[ -z "$pat" || "$pat" == "NONE" ]] && return
+  [[ "$pat" == "Safari" ]] && pat="Safari|Web App\.app|com\.apple\.WebKit\.WebContent"
+  [[ "$pat" == "Music" ]] && pat="Music\.app"
+  [[ "$pat" == "SteamHelper" ]] && pat="steamwebhelper|Steam Helper"
+  local pid cmd
+  /usr/bin/pgrep -fl -i -- "$pat" 2>/dev/null | while read -r pid cmd; do
+    [[ -z "$pid" || "$pid" == "$$" || "$pid" != <-> ]] && continue
+    [[ "$cmd" == *clutchbar-ctl* || "$cmd" == *clutchbar-menu* ]] && continue
+    echo "$pid"
+  done
+}
+
+stop_watchdog_only() {
+  /bin/launchctl kill SIGTERM "system/$LABEL" >/dev/null 2>&1 || true
+
+  if [[ -f "$PID_FILE" ]]; then
+    local wpid
+    wpid=$(cat "$PID_FILE" 2>/dev/null)
+    rm -f "$PID_FILE"
+    if [[ -n "$wpid" ]] && kill -0 "$wpid" 2>/dev/null; then
+      kill "$wpid" 2>/dev/null || true
+      for _ in 1 2 3; do
+        kill -0 "$wpid" 2>/dev/null || break
+        /bin/sleep 0.1
+      done
+      kill -9 "$wpid" 2>/dev/null || true
+    fi
+  fi
+}
+
+restore_priorities() {
+  local -aU reniced_pids taskpolicy_pids
+  [[ -f "$RENICED_FILE" ]] && reniced_pids=(${(f)"$(cat "$RENICED_FILE" 2>/dev/null)"})
+  [[ -f "$TASKPOLICY_FILE" ]] && taskpolicy_pids=(${(f)"$(cat "$TASKPOLICY_FILE" 2>/dev/null)"})
+  if [[ -f "$THROTTLED_LEGACY_FILE" ]]; then
+    local -a legacy_pids
+    legacy_pids=(${(f)"$(cat "$THROTTLED_LEGACY_FILE" 2>/dev/null)"})
+    reniced_pids+=("${legacy_pids[@]}")
+    taskpolicy_pids+=("${legacy_pids[@]}")
+  fi
+
+  rm -f "$RENICED_FILE" "$TASKPOLICY_FILE" "$THROTTLED_LEGACY_FILE"
+
+  local -aU live_reniced
+  for pid in "${reniced_pids[@]}"; do
+    [[ "$pid" == <-> ]] && kill -0 "$pid" 2>/dev/null && live_reniced+=("$pid")
+  done
+  if (( ${#live_reniced} > 0 )); then
+    /usr/bin/renice 0 -p "${live_reniced[@]}" >/dev/null 2>&1
+  fi
+
+  local -aU live_taskpolicy
+  for pid in "${taskpolicy_pids[@]}"; do
+    [[ "$pid" == <-> ]] && kill -0 "$pid" 2>/dev/null && live_taskpolicy+=("$pid")
+  done
+  if (( ${#live_taskpolicy} > 0 )); then
+    printf '%s\n' "${live_taskpolicy[@]}" | /usr/bin/xargs -P 8 -n 1 /usr/sbin/taskpolicy -B -p >/dev/null 2>&1
+  fi
+}
+
+restore_spotlight() {
+  local -aU spotlight_pids live_spotlight
+  [[ -f "$SPOTLIGHT_FILE" ]] && spotlight_pids=(${(f)"$(cat "$SPOTLIGHT_FILE" 2>/dev/null)"})
+  rm -f "$SPOTLIGHT_FILE"
+  for pid in "${spotlight_pids[@]}"; do
+    [[ "$pid" == <-> ]] && kill -0 "$pid" 2>/dev/null && live_spotlight+=("$pid")
+  done
+  if (( ${#live_spotlight} > 0 )); then
+    printf '%s\n' "${live_spotlight[@]}" | /usr/bin/xargs -P 8 -n 1 /usr/sbin/taskpolicy -B -p >/dev/null 2>&1
+  fi
+}
+
+stop_mode() {
+  stop_watchdog_only
+
+  local -aU frozen_pids
+  local had_awdl=0
+  [[ -f "$FROZEN_FILE" ]] && frozen_pids=(${(f)"$(cat "$FROZEN_FILE" 2>/dev/null)"})
+  [[ -f "$AWDL_FILE" ]] && had_awdl=1
+
+  # Clear state files immediately so an interruption can never leave stale state behind.
+  rm -f "$STATE_FILE" "$FROZEN_FILE" "$AWDL_FILE"
+
+  local -aU live_frozen
+  for pid in "${frozen_pids[@]}"; do
+    [[ "$pid" == <-> ]] && kill -0 "$pid" 2>/dev/null && live_frozen+=("$pid")
+  done
+  for proc in "${ALL_FREEZE_PROCS[@]}"; do
+    for pid in $(/usr/bin/pgrep -x "$proc" 2>/dev/null); do
+      live_frozen+=("$pid")
+    done
+  done
+  (( ${#live_frozen} > 0 )) && kill -CONT "${live_frozen[@]}" 2>/dev/null
+
+  restore_priorities
+  restore_spotlight
+
+  if (( had_awdl == 1 )); then
+    /sbin/ifconfig awdl0 up >/dev/null 2>&1
+  fi
+}
+
+watchdog_loop() {
+  echo "$$" > "$PID_FILE"
+  local state_line main_pat sec_pat opts
+  state_line=$(cat "$STATE_FILE" 2>/dev/null)
+  [[ -z "$state_line" ]] && exit 0
+
+  local -a parts
+  parts=(${(@s:|:)state_line})
+  main_pat="${parts[1]:-}"
+  sec_pat="${parts[2]:-NONE}"
+  opts="${parts[3]:-$DEFAULT_OPTS}"
+  [[ -z "$main_pat" ]] && exit 0
+
+  local manage_awdl=0
+  has_opt "$opts" "awdl" && manage_awdl=1
+
+  typeset -A tracked_reniced tracked_taskpolicy
+  local tick=0
+  while true; do
+    if (( manage_awdl == 1 )); then
+      if /sbin/ifconfig awdl0 2>/dev/null | /usr/bin/head -n 1 | /usr/bin/grep -qw "UP"; then
+        /sbin/ifconfig awdl0 down >/dev/null 2>&1
+      fi
+    fi
+
+    if (( tick == 0 )); then
+      if [[ "$main_pat" != "NONE" ]]; then
+        local -a main_pids
+        main_pids=(${(f)"$(find_pids "$main_pat")"})
+        if (( ${#main_pids} > 0 )); then
+          /usr/bin/renice -10 -p "${main_pids[@]}" >/dev/null 2>&1
+          printf '%s\n' "${main_pids[@]}" | /usr/bin/xargs -P 8 -n 1 /usr/sbin/taskpolicy -B -p >/dev/null 2>&1
+        fi
+      fi
+
+      if [[ -n "$sec_pat" && "$sec_pat" != "NONE" ]]; then
+        local -a sec_list
+        sec_list=(${(s:,:)sec_pat})
+        for sp in "${sec_list[@]}"; do
+          [[ -z "$sp" || "$sp" == "NONE" ]] && continue
+          local -a sp_pids new_renice new_tp
+          sp_pids=(${(f)"$(find_pids "$sp")"})
+          (( ${#sp_pids} == 0 )) && continue
+
+          if [[ "$sp" == "Safari" || "$sp" == "Discord" ]]; then
+            # Audio-safe throttling: renice 12 only (NO taskpolicy -b) to prevent WebRTC/audio glitches.
+            /usr/bin/renice 12 -p "${sp_pids[@]}" >/dev/null 2>&1
+            for pid in "${sp_pids[@]}"; do
+              if [[ -z "${tracked_reniced[$pid]}" ]]; then
+                tracked_reniced[$pid]=1
+                new_renice+=("$pid")
+              fi
+            done
+          else
+            /usr/bin/renice 10 -p "${sp_pids[@]}" >/dev/null 2>&1
+            printf '%s\n' "${sp_pids[@]}" | /usr/bin/xargs -P 8 -n 1 /usr/sbin/taskpolicy -b -p >/dev/null 2>&1
+            for pid in "${sp_pids[@]}"; do
+              if [[ -z "${tracked_reniced[$pid]}" ]]; then
+                tracked_reniced[$pid]=1
+                new_renice+=("$pid")
+              fi
+              if [[ -z "${tracked_taskpolicy[$pid]}" ]]; then
+                tracked_taskpolicy[$pid]=1
+                new_tp+=("$pid")
+              fi
+            done
+          fi
+
+          (( ${#new_renice} > 0 )) && printf '%s\n' "${new_renice[@]}" >> "$RENICED_FILE"
+          (( ${#new_tp} > 0 )) && printf '%s\n' "${new_tp[@]}" >> "$TASKPOLICY_FILE"
+        done
+      fi
+    fi
+
+    tick=$(( (tick + 1) % 6 ))
+    /bin/sleep 0.5
+  done
+}
+
+start_mode() {
+  local main_pat="${1:-cs2}"
+  local sec_pat="${2:-NONE}"
+  local opts="${3:-$DEFAULT_OPTS}"
+
+  if [[ ! "$main_pat" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Invalid main process pattern" >&2
+    exit 1
+  fi
+  if [[ ! "$sec_pat" =~ ^[A-Za-z0-9._,-]+$ ]]; then
+    echo "Invalid secondary process pattern" >&2
+    exit 1
+  fi
+  if [[ ! "$opts" =~ ^[A-Za-z0-9._,-]+$ ]]; then
+    echo "Invalid optimization flags" >&2
+    exit 1
+  fi
+
+  stop_watchdog_only
+  restore_priorities
+
+  : > "$RENICED_FILE"
+  : > "$TASKPOLICY_FILE"
+
+  if has_opt "$opts" "tm"; then
+    (/usr/bin/tmutil stopbackup </dev/null >/dev/null 2>&1 &!)
+  fi
+
+  if has_opt "$opts" "awdl"; then
+    : > "$AWDL_FILE"
+    if /sbin/ifconfig awdl0 2>/dev/null | /usr/bin/head -n 1 | /usr/bin/grep -qw "UP"; then
+      /sbin/ifconfig awdl0 down >/dev/null 2>&1
+    fi
+  elif [[ -f "$AWDL_FILE" ]]; then
+    rm -f "$AWDL_FILE"
+    /sbin/ifconfig awdl0 up >/dev/null 2>&1
+  fi
+
+  local -aU new_frozen
+  if has_opt "$opts" "photos"; then
+    for proc in "${PHOTOS_PROCS[@]}"; do
+      for pid in $(/usr/bin/pgrep -x "$proc" 2>/dev/null); do
+        if kill -STOP "$pid" 2>/dev/null; then
+          new_frozen+=("$pid")
+        fi
+      done
+    done
+  else
+    local -aU resume_photos
+    for proc in "${PHOTOS_PROCS[@]}"; do
+      for pid in $(/usr/bin/pgrep -x "$proc" 2>/dev/null); do
+        resume_photos+=("$pid")
+      done
+    done
+    (( ${#resume_photos} > 0 )) && kill -CONT "${resume_photos[@]}" 2>/dev/null
+  fi
+
+  if has_opt "$opts" "icloud"; then
+    for proc in "${ICLOUD_PROCS[@]}"; do
+      for pid in $(/usr/bin/pgrep -x "$proc" 2>/dev/null); do
+        if kill -STOP "$pid" 2>/dev/null; then
+          new_frozen+=("$pid")
+        fi
+      done
+    done
+  else
+    local -aU resume_icloud
+    for proc in "${ICLOUD_PROCS[@]}"; do
+      for pid in $(/usr/bin/pgrep -x "$proc" 2>/dev/null); do
+        resume_icloud+=("$pid")
+      done
+    done
+    (( ${#resume_icloud} > 0 )) && kill -CONT "${resume_icloud[@]}" 2>/dev/null
+  fi
+
+  if (( ${#new_frozen} > 0 )); then
+    printf '%s\n' "${new_frozen[@]}" > "$FROZEN_FILE"
+  else
+    : > "$FROZEN_FILE"
+  fi
+
+  if has_opt "$opts" "spotlight"; then
+    local -aU existing_spotlight new_spotlight
+    [[ -f "$SPOTLIGHT_FILE" ]] && existing_spotlight=(${(f)"$(cat "$SPOTLIGHT_FILE" 2>/dev/null)"})
+    for pid in $(/usr/bin/pgrep -x "mds_stores" 2>/dev/null); do
+      if (( ${existing_spotlight[(Ie)$pid]} > 0 )); then
+        new_spotlight+=("$pid")
+      elif /usr/sbin/taskpolicy -b -p "$pid" >/dev/null 2>&1; then
+        new_spotlight+=("$pid")
+      fi
+    done
+    if (( ${#new_spotlight} > 0 )); then
+      printf '%s\n' "${new_spotlight[@]}" > "$SPOTLIGHT_FILE"
+    else
+      : > "$SPOTLIGHT_FILE"
+    fi
+  else
+    restore_spotlight
+  fi
+
+  echo "${main_pat}|${sec_pat}|${opts}" > "$STATE_FILE"
+
+  ensure_plist
+  /bin/launchctl enable "system/$LABEL" >/dev/null 2>&1 || true
+  if ! /bin/launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    /bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1
+  fi
+  /bin/launchctl kickstart -k "system/$LABEL" >/dev/null 2>&1
+
+  for _ in {1..15}; do
+    [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null && break
+    /bin/sleep 0.1
+  done
+}
+
+reset_all() {
+  stop_mode
+  /bin/launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+  for pid in $(/usr/bin/pgrep -f "[/]usr/local/bin/clutchbar-ctl" 2>/dev/null); do
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+    kill -9 "$pid" 2>/dev/null || true
+  done
+  /usr/bin/pkill -9 -f "[t]mutil stopbackup" 2>/dev/null || true
+  /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1 || true
+  /sbin/ifconfig awdl0 up >/dev/null 2>&1 || true
+  rm -rf "$STATE_DIR"
+  mkdir -p "$STATE_DIR"
+}
+
+case "$1" in
+  start) start_mode "$2" "$3" "$4" ;;
+  stop) stop_mode ;;
+  reset) reset_all ;;
+  status)
+    if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+      echo "ON|$(cat "$STATE_FILE" 2>/dev/null)"
+    else
+      echo "OFF"
+    fi
+    ;;
+  clamshell-on)
+    /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1
+    ;;
+  clamshell-off)
+    /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1
+    ;;
+  clamshell-status)
+    if /usr/bin/pmset -g 2>/dev/null | /usr/bin/awk '/SleepDisabled/ {print $2}' | /usr/bin/grep -qx "1"; then
+      echo "ON"
+    else
+      echo "OFF"
+    fi
+    ;;
+  sleep-now)
+    /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1
+    /usr/bin/pmset sleepnow >/dev/null 2>&1
+    ;;
+  _watchdog) watchdog_loop ;;
+  *)
+    echo "Usage: $0 {start <game> <background_apps> [opts]|stop|reset|status|clamshell-on|clamshell-off|clamshell-status|sleep-now}"
+    exit 1
+    ;;
+esac

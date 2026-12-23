@@ -1,0 +1,24 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build & Bundle artifacts
+*.app/
+*.dmg
+*.sig
+*.key
+*.icns
+*.iconset/
+*.dSYM/
+.build/
+build/
+dist/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
