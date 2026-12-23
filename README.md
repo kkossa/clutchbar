@@ -10,6 +10,16 @@ A lightweight, native macOS menu bar utility (SwiftUI + AppKit) designed to elim
 - **Silent, cryptographically verified updates**: Checks GitHub Releases quietly (no popups or notifications) — when a newer release is available, the menu bar bolt turns **blue** and shows a one-click **Update** button inside the popover. Every downloaded DMG is verified against an embedded **Ed25519** (`CryptoKit`) public key before mounting or installing.
 - **No paid Apple Developer certificate required**: Compiles locally from source with Apple's built-in `swiftc` and ad-hoc signs the app bundle.
 
+## Screenshots
+
+| Game Mode (Active & Live Telemetry) | Background Optimizations |
+| :---: | :---: |
+| <img src="Assets/Screenshots/gamemode-active.jpg" alt="Game Mode active with live telemetry" width="420" /> | <img src="Assets/Screenshots/gamemode-optimizations.jpg" alt="Configurable background optimizations" width="420" /> |
+
+| Input Guard (Shift + Scroll & Shortcuts) | Power & Lid Control |
+| :---: | :---: |
+| <img src="Assets/Screenshots/input-guard.jpg" alt="Input Guard tab" width="420" /> | <img src="Assets/Screenshots/power-tab.jpg" alt="Power and lid control tab" width="420" /> |
+
 ## Features
 
 ### Game Mode
